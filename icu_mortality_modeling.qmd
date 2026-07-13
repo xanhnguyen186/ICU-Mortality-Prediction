@@ -1,0 +1,661 @@
+---
+title: "Project 3"
+format: html
+editor: visual
+---
+
+```{r}
+#| echo: false
+#| warning: false
+#| message: false
+library(tidyverse)
+library(broom)
+library(dplyr)
+library(yardstick)
+library(tidyr)
+library(knitr)
+library(ggplot2)
+library(fastDummies)
+library(rsample)
+library(parsnip)
+library(workflows)
+library(tune)
+library(vip)
+library(xgboost)
+library(embed)
+library(dials)
+library(glmnet)
+library(ranger)
+library(brulee)
+
+rm(list = ls())
+```
+
+## Data preprocessing
+
+```{r}
+# =============================================================================
+# STEP 1: Load data
+# =============================================================================
+train_X  <- read.csv("train_X.csv",  stringsAsFactors = FALSE)
+train_y  <- read.csv("train_y.csv",  stringsAsFactors = FALSE)
+test_X   <- read.csv("test_X.csv",   stringsAsFactors = FALSE)
+icd_meta <- read.csv("MIMIC_metadata_diagnose.csv", stringsAsFactors = FALSE)
+test_ids <- test_X$icustay_id
+
+# =============================================================================
+# STEP 2: Merge X and y
+# =============================================================================
+mimic_df <- merge(train_X, train_y, by = "icustay_id")
+
+# =============================================================================
+# STEP 3: Remove impossible observations
+# =============================================================================
+bad_rows <- with(mimic_df,
+  HeartRate_Min < 10  |
+  SysBP_Min     < 20  |
+  TempC_Min     < 25  |
+  SpO2_Min      < 40  |
+  Glucose_Max   > 1500
+)
+cat("Impossible observations removed:", sum(bad_rows), "\n")
+mimic_df <- mimic_df[!bad_rows, ]
+cat("Rows remaining:", nrow(mimic_df), "\n")
+
+# =============================================================================
+# STEP 4: Comorbidities from secondary diagnoses
+# =============================================================================
+diagnoses <- read.csv("MIMIC_diagnoses.csv")
+
+comorbidity <- diagnoses |>
+  group_by(HADM_ID) |>
+  summarise(
+    n_comorbidities  = n(),
+    has_sepsis       = as.integer(any(ICD9_CODE %in% c("99591","99592"))),
+    has_resp_fail    = as.integer(any(ICD9_CODE %in% c("51881","51882","51884"))),
+    has_heart_fail   = as.integer(any(ICD9_CODE %in% c("4280","4281","42820"))),
+    has_renal_fail   = as.integer(any(ICD9_CODE %in% c("5849","5850","5851"))),
+    has_liver_fail   = as.integer(any(ICD9_CODE %in% c("5722","5723","5724"))),
+    has_shock        = as.integer(any(ICD9_CODE %in% c("7855","78551","78559"))),
+    has_coagulopathy = as.integer(any(ICD9_CODE %in% c("2866","2869","28651"))),
+    has_cancer       = as.integer(any(str_starts(ICD9_CODE, "14") |
+                                      str_starts(ICD9_CODE, "15") |
+                                      str_starts(ICD9_CODE, "16") |
+                                      str_starts(ICD9_CODE, "17") |
+                                      str_starts(ICD9_CODE, "19") |
+                                      str_starts(ICD9_CODE, "20"))),
+    n_organ_failures = as.integer(any(ICD9_CODE %in% c("99591","99592"))) +
+                       as.integer(any(ICD9_CODE %in% c("51881","51882","51884"))) +
+                       as.integer(any(ICD9_CODE %in% c("4280","4281","42820"))) +
+                       as.integer(any(ICD9_CODE %in% c("5849","5850","5851")))
+  )
+
+mimic_df <- mimic_df |>
+  left_join(comorbidity, by = c("hadm_id" = "HADM_ID")) |>
+  mutate(
+    n_comorbidities = replace_na(n_comorbidities, 0),
+    has_sepsis      = replace_na(has_sepsis,      0),
+    has_resp_fail   = replace_na(has_resp_fail,   0),
+    has_heart_fail  = replace_na(has_heart_fail,  0),
+    has_renal_fail  = replace_na(has_renal_fail,  0)
+  )
+
+test_X <- test_X |>
+  left_join(comorbidity, by = c("hadm_id" = "HADM_ID")) |>
+  mutate(
+    n_comorbidities = replace_na(n_comorbidities, 0),
+    has_sepsis      = replace_na(has_sepsis,      0),
+    has_resp_fail   = replace_na(has_resp_fail,   0),
+    has_heart_fail  = replace_na(has_heart_fail,  0),
+    has_renal_fail  = replace_na(has_renal_fail,  0)
+  )
+
+# =============================================================================
+# STEP 5: Join ICD9 metadata + diagnosis keyword flags (NO target encoding here)
+# Target encoding moved INSIDE recipe to prevent leakage
+# =============================================================================
+
+# Clean metadata
+icd_meta$ICD9_CODE     <- as.character(icd_meta$ICD9_CODE)
+icd_meta$SHORT_DIAGNOSE <- toupper(icd_meta$SHORT_DIAGNOSE)
+icd_meta$LONG_DIAGNOSE  <- toupper(icd_meta$LONG_DIAGNOSE)
+
+# Join to train and test
+mimic_df <- mimic_df |>
+  left_join(icd_meta, by = c("ICD9_diagnosis" = "ICD9_CODE"))
+
+test_X <- test_X |>
+  left_join(icd_meta, by = c("ICD9_diagnosis" = "ICD9_CODE"))
+
+# Fill missing descriptions
+mimic_df$SHORT_DIAGNOSE[is.na(mimic_df$SHORT_DIAGNOSE)] <- "UNKNOWN"
+mimic_df$LONG_DIAGNOSE[is.na(mimic_df$LONG_DIAGNOSE)]   <- "UNKNOWN"
+test_X$SHORT_DIAGNOSE[is.na(test_X$SHORT_DIAGNOSE)]     <- "UNKNOWN"
+test_X$LONG_DIAGNOSE[is.na(test_X$LONG_DIAGNOSE)]       <- "UNKNOWN"
+
+# Keyword flags from combined diagnosis text — no leakage, purely rule-based
+add_dx_flags <- function(data) {
+  dx <- toupper(paste(data$DIAGNOSIS, data$SHORT_DIAGNOSE, data$LONG_DIAGNOSE))
+  data$dx_sepsis      <- as.integer(str_detect(dx, "SEPSIS|SEPTIC"))
+  data$dx_respiratory <- as.integer(str_detect(dx, "RESPIRATORY|PNEUMONIA|LUNG|PULMONARY|ARDS"))
+  data$dx_cardiac     <- as.integer(str_detect(dx, "HEART|CARDIAC|MYOCARDIAL|CORONARY|CHF"))
+  data$dx_stroke      <- as.integer(str_detect(dx, "STROKE|CVA|CEREBRAL|HEMORRHAGE"))
+  data$dx_renal       <- as.integer(str_detect(dx, "RENAL|KIDNEY"))
+  data$dx_trauma      <- as.integer(str_detect(dx, "TRAUMA|FRACTURE|INJURY"))
+  data$diagnosis_risk_count <- rowSums(
+    data[, c("dx_sepsis","dx_respiratory","dx_cardiac",
+             "dx_stroke","dx_renal","dx_trauma")], na.rm = TRUE)
+  data
+}
+
+mimic_df <- add_dx_flags(mimic_df)
+test_X   <- add_dx_flags(test_X)
+
+# ICD9 3-digit prefix — kept as character for recipe encoding
+mimic_df <- mimic_df |>
+  mutate(icd9_3digit = substr(as.character(ICD9_diagnosis), 1, 3))
+test_X <- test_X |>
+  mutate(icd9_3digit = substr(as.character(ICD9_diagnosis), 1, 3))
+
+# =============================================================================
+# STEP 6: Preprocess function
+# =============================================================================
+preprocess <- function(data) {
+
+  # Age calculation
+  data$DOB       <- as.Date(data$DOB)
+  data$ADMITTIME <- as.POSIXct(data$ADMITTIME)
+  data$age <- as.numeric(
+    difftime(data$ADMITTIME, data$DOB, units = "days")
+  ) / 365.25
+  data$age <- pmin(data$age, 90)
+
+  # Interactions
+  data <- data |>
+    mutate(
+      sepsis_organ_failure = has_sepsis * (has_renal_fail + has_heart_fail + has_resp_fail),
+      age_comorbidity      = age * n_comorbidities
+    )
+
+  # Drop ID, date, and raw text columns
+  # Keep ICD9_diagnosis and icd9_3digit — recipe will target encode them
+  data <- data |>
+    dplyr::select(-DOB, -ADMITTIME, -Diff,
+                  -subject_id, -hadm_id, -icustay_id,
+                  -DIAGNOSIS,
+                  -SHORT_DIAGNOSE,   # captured by keyword flags
+                  -LONG_DIAGNOSE)    # captured by keyword flags
+
+  # Winsorise vitals
+  data <- data |>
+    mutate(
+      HeartRate_Min  = pmax(HeartRate_Min,   10),
+      HeartRate_Max  = pmin(HeartRate_Max,  250),
+      HeartRate_Mean = pmax(pmin(HeartRate_Mean, 250), 10),
+      SysBP_Min      = pmax(SysBP_Min,       20),
+      SysBP_Max      = pmin(SysBP_Max,      260),
+      SysBP_Mean     = pmax(pmin(SysBP_Mean, 260), 20),
+      DiasBP_Min     = pmax(DiasBP_Min,      10),
+      DiasBP_Max     = pmin(DiasBP_Max,     180),
+      DiasBP_Mean    = pmax(pmin(DiasBP_Mean, 180), 10),
+      MeanBP_Min     = pmax(MeanBP_Min,      20),
+      MeanBP_Max     = pmin(MeanBP_Max,     200),
+      MeanBP_Mean    = pmax(pmin(MeanBP_Mean, 200), 20),
+      RespRate_Min   = pmax(RespRate_Min,     4),
+      RespRate_Max   = pmin(RespRate_Max,    60),
+      RespRate_Mean  = pmax(pmin(RespRate_Mean, 60), 4),
+      TempC_Min      = pmax(TempC_Min,       27),
+      TempC_Max      = pmin(TempC_Max,       42),
+      TempC_Mean     = pmax(pmin(TempC_Mean, 42), 27),
+      SpO2_Min       = pmax(SpO2_Min,        50),
+      SpO2_Max       = pmin(SpO2_Max,       100),
+      SpO2_Mean      = pmax(pmin(SpO2_Mean, 100), 50),
+      Glucose_Min    = pmax(Glucose_Min,     30),
+      Glucose_Max    = pmin(Glucose_Max,    800),
+      Glucose_Mean   = pmax(pmin(Glucose_Mean, 800), 30)
+    )
+
+  # Feature engineering
+  data <- data |>
+    mutate(
+      HeartRate_range = HeartRate_Max - HeartRate_Min,
+      SysBP_range     = SysBP_Max     - SysBP_Min,
+      SpO2_range      = SpO2_Max      - SpO2_Min,
+      Glucose_range   = Glucose_Max   - Glucose_Min,
+      RespRate_range  = RespRate_Max  - RespRate_Min,
+      shock_index     = HeartRate_Mean / SysBP_Mean,
+      pulse_pressure  = SysBP_Mean - DiasBP_Mean,
+      MAP_ratio       = MeanBP_Min / MeanBP_Max
+    )
+
+  # Encode GENDER
+  data$GENDER <- ifelse(data$GENDER == "M", 1L, 0L)
+
+  # One-hot encode categoricals (excluding ICD9 — handled by recipe)
+  cat_cols <- c("ADMISSION_TYPE", "INSURANCE", "RELIGION",
+                "MARITAL_STATUS", "ETHNICITY", "FIRST_CAREUNIT")
+
+  data <- dummy_cols(
+    data,
+    select_columns          = cat_cols,
+    remove_first_dummy      = TRUE,
+    remove_selected_columns = TRUE
+  )
+
+  data <- data |> janitor::clean_names()
+  return(data)
+}
+
+# =============================================================================
+# STEP 7: Apply preprocessing
+# =============================================================================
+train_processed <- preprocess(mimic_df)
+test_processed  <- preprocess(test_X)
+
+cat("Train features:", ncol(train_processed), "\n")
+cat("Test features: ", ncol(test_processed),  "\n")
+```
+
+## Split data
+
+```{r}
+set.seed(123)
+
+# y_all comes from train_processed target column
+y_all <- train_processed$hospital_expire_flag
+
+# Combine features + target
+full_data <- train_processed |>
+  mutate(hospital_expire_flag = factor(y_all,
+                                       levels = c(1, 0),
+                                       labels = c("Died", "Survived")))
+
+# Split
+data_split <- initial_split(full_data, prop = 0.80,
+                            strata = hospital_expire_flag)
+train_set  <- training(data_split)
+test_set   <- testing(data_split)
+```
+
+## XGBoost
+
+```{r}
+xgb_spec <- boost_tree(
+  trees          = tune(),
+  tree_depth     = tune(),
+  learn_rate     = tune(),
+  loss_reduction = tune(),
+  min_n          = tune(),
+  sample_size    = 0.8,
+  mtry           = 0.6
+) |>
+  set_engine("xgboost", counts = FALSE) |>
+  set_mode("classification")
+
+xgb_recipe <- recipe(hospital_expire_flag ~ ., data = train_set) |>
+  step_zv(all_predictors()) |>
+  step_lencode_mixed(icd9_diagnosis, icd9_3digit,
+                     outcome = vars(hospital_expire_flag)) |>
+  step_normalize(all_numeric_predictors())
+
+xgb_wf <- workflow() |>
+  add_recipe(xgb_recipe) |>
+  add_model(xgb_spec)
+
+xgb_grid <- grid_regular(
+  trees(range          = c(1000, 2000)),
+  tree_depth(range     = c(3, 8)),      # cap at 6 not 8
+  learn_rate(range     = c(-3, -1)),  # 0.001 to 0.03
+  loss_reduction(range = c(0, 3)),
+  min_n(range          = c(5, 30)),
+  levels = 3
+) 
+
+set.seed(123)
+xgb_folds <- vfold_cv(train_set, v = 5, strata = hospital_expire_flag)
+
+set.seed(123)
+xgb_res <- xgb_wf |>
+  tune_grid(
+    resamples = xgb_folds,
+    grid      = xgb_grid,
+    metrics   = metric_set(roc_auc)
+  )
+
+xgb_res |> show_best(metric = "roc_auc", n = 5)
+
+# Finalise cleanly
+xgb_best    <- xgb_res |> select_best(metric = "roc_auc")
+xgb_final_wf <- xgb_wf |> finalize_workflow(xgb_best)
+
+set.seed(123)
+xgb_fit <- xgb_final_wf |> fit(data = train_set)
+
+xgb_in <- augment(xgb_fit, train_set)$.pred_Died
+roc_auc(train_set |> mutate(.pred_Died = xgb_in),
+        truth = hospital_expire_flag, .pred_Died)
+
+xgb_out <- augment(xgb_fit, test_set)$.pred_Died
+roc_auc(test_set |> mutate(.pred_Died = xgb_out),
+        truth = hospital_expire_flag, .pred_Died)
+```
+
+```{r}
+# =============================================================================
+# STEP 9: Recipe (target encoding inside — no leakage)
+# =============================================================================
+xgb_recipe <- recipe(hospital_expire_flag ~ ., data = train_set) |>
+  step_zv(all_predictors()) |>
+  step_lencode_mixed(icd9_diagnosis, icd9_3digit,
+                     outcome = vars(hospital_expire_flag)) |>
+  step_normalize(all_numeric_predictors())
+
+# =============================================================================
+# STEP 10: XGBoost — plug your best params here
+# =============================================================================
+xgb_final <- boost_tree(
+  trees          = 1000,   # <-- your best
+  tree_depth     = 8,      # <-- your best
+  learn_rate     = 0.01,   # <-- your best
+  loss_reduction = 1.0,    # <-- your best
+  min_n          = 5,     # <-- your best
+  sample_size    = 0.8,
+  mtry           = 0.6
+) |>
+  set_engine("xgboost", counts = FALSE) |>
+  set_mode("classification")
+
+xgb_wf <- workflow() |>
+  add_recipe(xgb_recipe) |>
+  add_model(xgb_final)
+
+# Fit on train_set (80%)
+set.seed(123)
+xgb_fit <- xgb_wf |> fit(data = train_set)
+
+xgb_in <- augment(xgb_fit, train_set)$.pred_Died
+roc_auc(train_set |> mutate(.pred_Died = xgb_in),
+        truth = hospital_expire_flag, .pred_Died)
+
+xgb_out <- augment(xgb_fit, test_set)$.pred_Died
+roc_auc(test_set |> mutate(.pred_Died = xgb_out),
+        truth = hospital_expire_flag, .pred_Died)
+```
+
+## Logistic
+
+```{r}
+
+log_recipe <- recipe(hospital_expire_flag ~ ., data = train_set) |>
+  step_zv(all_predictors()) |>
+  step_lencode_mixed(icd9_diagnosis, icd9_3digit,
+                     outcome = vars(hospital_expire_flag)) |>
+  step_normalize(all_numeric_predictors())
+
+# Simple logistic regression — no tuning
+log_spec <- logistic_reg(penalty = 0.01, mixture = 1) |>
+  set_engine("glmnet") |>
+  set_mode("classification")
+
+log_wf <- workflow() |>
+  add_recipe(log_recipe) |>       # reuse existing recipe
+  add_model(log_spec)
+
+set.seed(123)
+log_fit <- log_wf |> fit(data = train_set)
+
+# In-sample AUC
+log_in <- augment(log_fit, train_set)$.pred_Died
+roc_auc(train_set |> mutate(.pred_Died = log_in),
+        truth = hospital_expire_flag, .pred_Died)
+
+# Out-of-sample AUC
+log_out <- augment(log_fit, test_set)$.pred_Died
+roc_auc(test_set |> mutate(.pred_Died = log_out),
+        truth = hospital_expire_flag, .pred_Died)
+```
+
+## KNN
+
+```{r}
+knn_recipe <- recipe(hospital_expire_flag ~ ., data = train_set) |>
+  step_zv(all_predictors()) |>
+  step_lencode_mixed(icd9_diagnosis, icd9_3digit,
+                     outcome = vars(hospital_expire_flag)) |>
+  step_normalize(all_numeric_predictors())
+
+
+tune_spec <- 
+  nearest_neighbor(
+    neighbors = tune(), 
+    weight_func = tune(), 
+    dist_power = tune()
+  ) |> 
+  set_mode("classification") |>
+  set_engine("kknn") #specify how to learn the parameters
+
+neighbour_grid <- tibble(neighbors = rep(c(5, 10, 15, 20, 25, 30, 35, 40, 45, 50), 2*3),
+                         weight_func = rep(c(rep("rectangular", 10), rep("inv", 10)), 3),
+                         dist_power = c(rep(1, 20), rep(2, 20), rep(3, 20)))
+
+set.seed(123)
+p_folds <- vfold_cv(train_set, v = 5, strata = hospital_expire_flag)
+
+kNN_wf <- workflow() |>
+  add_model(tune_spec) |>
+  add_recipe(knn_recipe)
+
+set.seed(123)
+kNN_res <- 
+  kNN_wf |> 
+  tune_grid(
+    resamples = p_folds,
+    grid = neighbour_grid,
+    metrics = NULL #NULL to compute a standard set of metrics.
+    )
+
+kNN_res |> show_best(metric = "roc_auc", n = 3)
+knn_best    <- kNN_res |> select_best(metric = "roc_auc")
+knn_final_wf <- kNN_wf |> finalize_workflow(knn_best)
+
+set.seed(123)
+knn_fit <- knn_final_wf |> fit(data = train_set)
+
+# Out of sample AUC
+knn_out <- augment(knn_fit, test_set)$.pred_Died
+roc_auc(test_set |> mutate(.pred_Died = knn_out),
+        truth = hospital_expire_flag, .pred_Died)
+```
+
+\
+
+## Random forest
+
+```{r}
+rf_recipe <- recipe(hospital_expire_flag ~ ., data = train_set) |>
+  step_zv(all_predictors()) |>
+  step_lencode_mixed(icd9_diagnosis, icd9_3digit,
+                     outcome = vars(hospital_expire_flag))
+  # no normalize needed for RF
+
+rf_spec <- rand_forest(
+  trees = 500,
+  mtry  = tune(),
+  min_n = tune()
+) |>
+  set_engine("ranger", importance = "impurity") |>
+  set_mode("classification")
+
+rf_wf <- workflow() |>
+  add_recipe(rf_recipe) |>
+  add_model(rf_spec)
+
+rf_grid <- grid_regular(
+  mtry(range  = c(5, 30)),
+  min_n(range = c(10, 40)),
+  levels = 4
+)
+
+set.seed(123)
+rf_res <- rf_wf |>
+  tune_grid(
+    resamples = xgb_folds,    # reuse same folds
+    grid      = rf_grid,
+    metrics   = metric_set(roc_auc)
+  )
+
+rf_res |> show_best(metric = "roc_auc", n = 3)
+rf_best     <- rf_res |> select_best(metric = "roc_auc")
+rf_final_wf <- rf_wf |> finalize_workflow(rf_best)
+
+set.seed(123)
+rf_fit <- rf_final_wf |> fit(data = train_set)
+
+# Random Forest in and out of sample AUC
+rf_in <- augment(rf_fit, train_set)$.pred_Died
+roc_auc(train_set |> mutate(.pred_Died = rf_in),
+        truth = hospital_expire_flag, .pred_Died)
+
+rf_out <- augment(rf_fit, test_set)$.pred_Died
+roc_auc(test_set |> mutate(.pred_Died = rf_out),
+        truth = hospital_expire_flag, .pred_Died)
+```
+
+## Neural Network
+
+```{r}
+# ============================================================
+# Neural Network
+# ============================================================
+library(brulee)  # tidymodels neural network engine
+
+nn_recipe <- recipe(hospital_expire_flag ~ ., data = train_set) |>
+  step_zv(all_predictors()) |>
+  step_lencode_mixed(icd9_diagnosis, icd9_3digit,
+                     outcome = vars(hospital_expire_flag)) |>
+  step_normalize(all_numeric_predictors())
+
+nn_spec <- mlp(
+  hidden_units = tune(),
+  penalty      = tune(),
+  epochs       = tune(),
+  learn_rate   = tune()
+) |>
+  set_engine("brulee") |>
+  set_mode("classification")
+
+nn_wf <- workflow() |>
+  add_recipe(nn_recipe) |>
+  add_model(nn_spec)
+
+nn_grid <- grid_regular(
+  hidden_units(range = c(32, 128)),
+  penalty(range      = c(-4, -1)),
+  epochs(range       = c(50, 200)),
+  learn_rate(range   = c(-3, -1)),
+  levels = 3
+)
+
+set.seed(123)
+nn_res <- nn_wf |>
+  tune_grid(
+    resamples = xgb_folds,    # reuse same folds
+    grid      = nn_grid,
+    metrics   = metric_set(roc_auc)
+  )
+
+nn_res |> show_best(metric = "roc_auc", n = 3)
+nn_best     <- nn_res |> select_best(metric = "roc_auc")
+nn_final_wf <- nn_wf  |> finalize_workflow(nn_best)
+
+set.seed(123)
+nn_fit <- nn_final_wf |> fit(data = train_set)
+
+# Neural Network in and out of sample AUC
+nn_in <- augment(nn_fit, train_set)$.pred_Died
+roc_auc(train_set |> mutate(.pred_Died = nn_in),
+        truth = hospital_expire_flag, .pred_Died)
+
+nn_out <- augment(nn_fit, test_set)$.pred_Died
+roc_auc(test_set |> mutate(.pred_Died = nn_out),
+        truth = hospital_expire_flag, .pred_Died)
+
+```
+
+## Kaggle
+
+```{r}
+# Get predictions from models fitted on train_set (80%)
+xgb_prob <- augment(xgb_fit, test_set)$.pred_Died
+rf_prob  <- augment(rf_fit,  test_set)$.pred_Died
+log_prob <- augment(log_fit, test_set)$.pred_Died
+knn_prob <- augment(knn_fit, test_set)$.pred_Died
+nn_out <- augment(nn_fit, test_set)$.pred_Died
+```
+
+```{r}
+weight_grid <- expand.grid(
+  xgb = seq(0, 0.5, by = 0.05),
+  rf  = seq(0, 0.7, by = 0.05),
+  log = seq(0, 0.2, by = 0.05),
+  knn = seq(0, 0.2, by = 0.05),
+  nn  = seq(0, 0.3, by = 0.05)
+) |>
+  filter(abs(xgb + rf + log + knn + nn - 1) < 0.001)
+
+cat("Total combinations to test:", nrow(weight_grid), "\n")
+
+# Test all combinations
+results <- vector("numeric", nrow(weight_grid))
+
+for (i in seq_len(nrow(weight_grid))) {
+  w <- weight_grid[i, ]
+  ensemble <- w$xgb * xgb_out +
+              w$rf  * rf_out  +
+              w$log * log_out +
+              w$knn * knn_out +
+              w$nn  * nn_out
+  results[i] <- roc_auc(
+    test_set |> mutate(.pred_Died = ensemble),
+    truth = hospital_expire_flag,
+    .pred_Died
+  )$.estimate
+}
+
+weight_grid$auc <- results
+
+# Top 10
+top10 <- weight_grid |>
+  arrange(desc(auc)) |>
+  head(10)
+
+print(top10)
+
+cat(sprintf("\nBest: XGB:%.2f RF:%.2f LOG:%.2f KNN:%.2f NN:%.2f | AUC: %.6f\n",
+            top10$xgb[1], top10$rf[1], top10$log[1],
+            top10$knn[1], top10$nn[1], top10$auc[1]))
+```
+
+```{r}
+# Refit all on full_data first
+set.seed(123); xgb_fit_full <- xgb_final_wf |> fit(data = full_data)
+set.seed(123); rf_fit_full  <- rf_final_wf  |> fit(data = full_data)
+set.seed(123); knn_fit_full <- knn_final_wf |> fit(data = full_data)
+set.seed(123); nn_fit_full  <- nn_final_wf  |> fit(data = full_data)
+
+xgb_kaggle <- augment(xgb_fit_full, test_processed)$.pred_Died
+rf_kaggle   <- augment(rf_fit_full,  test_processed)$.pred_Died
+knn_kaggle  <- augment(knn_fit_full, test_processed)$.pred_Died
+nn_kaggle   <- augment(nn_fit_full,  test_processed)$.pred_Died
+
+ensemble_kaggle <- 0.40 * xgb_kaggle +
+                   0.45 * rf_kaggle  +
+                   0.05 * knn_kaggle +
+                   0.10 * nn_kaggle
+
+submission <- data.frame(
+  icustay_id           = test_ids,
+  HOSPITAL_EXPIRE_FLAG = ensemble_kaggle
+)
+write.csv(submission, "submission_best_blend.csv", row.names = FALSE)
+```
