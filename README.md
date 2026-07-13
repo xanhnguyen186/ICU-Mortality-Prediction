@@ -53,7 +53,6 @@ R · tidymodels · brulee (neural network) · xgboost · ranger (random forest)
 ## Files
 
 - `icu_mortality_modeling.qmd` — modeling notebook (source)
-- `icu_mortality_modeling.html` — rendered notebook with code and results
 - `icu_mortality_report.pdf` — summary report
 
 ---
